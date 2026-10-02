@@ -23,6 +23,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let output_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+    let mut avx2_rounds = String::from("{\n");
+    for (round, constant) in sha512_constants::ROUND_CONSTANTS.iter().enumerate() {
+        writeln!(
+            avx2_rounds,
+            "    sha512_round!({round}, 0x{constant:016x}u64);"
+        )
+        .expect("write to String");
+    }
+    avx2_rounds.push_str("}\n");
+    fs::write(output_dir.join("sha512_avx2_rounds.rs"), avx2_rounds)
+        .expect("write generated AVX2 rounds");
     generate_shader(
         NATIVE_TEMPLATE,
         output_dir.join("sha512_search.wgsl"),

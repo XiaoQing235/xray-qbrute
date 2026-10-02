@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 
 use crate::candidate::{self, CandidateConfig};
-use crate::sha512_constants::{IV, ROUND_CONSTANTS};
+use crate::sha512_constants::IV;
 
 use super::{
     BackendOutcome, ProgressReporter, SEARCH_CHUNK_SIZE, SearchConfig, SearchError, SearchHit,
@@ -153,57 +153,73 @@ unsafe fn first_digest_words_avx2(indices: [u64; 4], config: CandidateConfig) ->
         _mm256_set1_epi64x(IV[7] as i64),
     );
 
-    for (round, &constant) in ROUND_CONSTANTS.iter().enumerate() {
-        let word = if round < 16 {
-            schedule[round]
-        } else {
-            let x = schedule[(round + 1) & 15];
-            let y = schedule[(round + 14) & 15];
-            let (sigma0, sigma1) = (
-                _mm256_xor_si256(
-                    _mm256_xor_si256(rotr!(x, 1), rotr!(x, 8)),
-                    _mm256_srli_epi64::<7>(x),
-                ),
-                _mm256_xor_si256(
-                    _mm256_xor_si256(rotr!(y, 19), rotr!(y, 61)),
-                    _mm256_srli_epi64::<6>(y),
-                ),
-            );
-            let word = _mm256_add_epi64(
-                _mm256_add_epi64(sigma1, schedule[(round + 9) & 15]),
-                _mm256_add_epi64(sigma0, schedule[round & 15]),
-            );
-            schedule[round & 15] = word;
-            word
+    macro_rules! sha512_round {
+        // The final round only needs to produce the first digest word.
+        (@store 79, $word:ident) => {};
+        (@store $round:tt, $word:ident) => {
+            schedule[$round & 15] = $word;
         };
+        (@advance 79, $temp:ident) => {};
+        (@set_d 78) => {};
+        (@set_d $round:tt) => {
+            d = c;
+        };
+        (@advance $round:tt, $temp:ident) => {
+            h = g;
+            g = f;
+            f = e;
+            e = _mm256_add_epi64(d, $temp);
+            sha512_round!(@set_d $round);
+            c = b;
+            b = a;
+        };
+        ($round:tt, $constant:literal) => {{
+            let word = if $round < 16 {
+                schedule[$round & 15]
+            } else {
+                let x = schedule[($round + 1) & 15];
+                let y = schedule[($round + 14) & 15];
+                let (sigma0, sigma1) = (
+                    _mm256_xor_si256(
+                        _mm256_xor_si256(rotr!(x, 1), rotr!(x, 8)),
+                        _mm256_srli_epi64::<7>(x),
+                    ),
+                    _mm256_xor_si256(
+                        _mm256_xor_si256(rotr!(y, 19), rotr!(y, 61)),
+                        _mm256_srli_epi64::<6>(y),
+                    ),
+                );
+                let word = _mm256_add_epi64(
+                    _mm256_add_epi64(sigma1, schedule[($round + 9) & 15]),
+                    _mm256_add_epi64(sigma0, schedule[$round & 15]),
+                );
+                sha512_round!(@store $round, word);
+                word
+            };
 
-        let (sigma1, ch, constant) = (
-            _mm256_xor_si256(_mm256_xor_si256(rotr!(e, 14), rotr!(e, 18)), rotr!(e, 41)),
-            _mm256_xor_si256(_mm256_and_si256(e, f), _mm256_andnot_si256(e, g)),
-            _mm256_set1_epi64x(constant as i64),
-        );
-        let temp1 = _mm256_add_epi64(
-            unsafe { add3(h, constant, _mm256_add_epi64(sigma1, ch)) },
-            word,
-        );
-        let (sigma0, majority) = (
-            _mm256_xor_si256(_mm256_xor_si256(rotr!(a, 28), rotr!(a, 34)), rotr!(a, 39)),
-            _mm256_xor_si256(
-                _mm256_xor_si256(_mm256_and_si256(a, b), _mm256_and_si256(a, c)),
-                _mm256_and_si256(b, c),
-            ),
-        );
-        let temp2 = _mm256_add_epi64(sigma0, majority);
+            let (sigma1, ch, constant) = (
+                _mm256_xor_si256(_mm256_xor_si256(rotr!(e, 14), rotr!(e, 18)), rotr!(e, 41)),
+                _mm256_xor_si256(_mm256_and_si256(e, f), _mm256_andnot_si256(e, g)),
+                _mm256_set1_epi64x($constant as i64),
+            );
+            let temp1 = _mm256_add_epi64(
+                unsafe { add3(h, constant, _mm256_add_epi64(sigma1, ch)) },
+                word,
+            );
+            let (sigma0, majority) = (
+                _mm256_xor_si256(_mm256_xor_si256(rotr!(a, 28), rotr!(a, 34)), rotr!(a, 39)),
+                _mm256_xor_si256(
+                    _mm256_xor_si256(_mm256_and_si256(a, b), _mm256_and_si256(a, c)),
+                    _mm256_and_si256(b, c),
+                ),
+            );
+            let temp2 = _mm256_add_epi64(sigma0, majority);
 
-        h = g;
-        g = f;
-        f = e;
-        e = _mm256_add_epi64(d, temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = _mm256_add_epi64(temp1, temp2);
+            sha512_round!(@advance $round, temp1);
+            a = _mm256_add_epi64(temp1, temp2);
+        }};
     }
+    include!(concat!(env!("OUT_DIR"), "/sha512_avx2_rounds.rs"));
 
     let digest_word = _mm256_add_epi64(a, _mm256_set1_epi64x(IV[0] as i64));
     let mut output = [0u64; 4];
